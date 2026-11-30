@@ -42,6 +42,25 @@
   function periodo() { return S.data && S.data.periodos.filter(function (p) { return p.id === S.periodoId; })[0]; }
   function periodoDeFecha(f) { return S.data.periodos.filter(function (p) { return f >= p.inicio && f <= p.fin; })[0]; }
 
+  // ===================== Suplente (acceso temporal) =====================
+  function esSup() { return !!(S.user && S.user.rol === 'suplente'); }
+  function SUP() { return esSup() ? (S.user.suplencia || { permisos: {} }) : null; }
+  /** ¿El usuario puede hacer esto? La maestra titular y el admin siempre; el suplente según lo que le dieron. */
+  function puede(k) { return !esSup() || !!SUP().permisos[k]; }
+  function fechaEditable(f) { var s = SUP(); return !s || s.permisos.fueraPeriodo || (f >= s.desde && f <= s.hasta); }
+  function periodoEditable(p) { var s = SUP(); return !s || s.permisos.fueraPeriodo || !!(p && !(p.fin < s.desde || p.inicio > s.hasta)); }
+  /** Envuelve una vista en modo "solo ver" para el suplente cuando está fuera de sus fechas. */
+  function soloVer(ro, html, motivo) {
+    if (!ro) return html;
+    var s = SUP();
+    return '<div class="solo-lectura"><div class="banner info small">🔒 Solo puedes ver: ' + (motivo || 'está fuera de tu periodo de suplencia') + ' (' + esc(fmtDate(s.desde)) + ' – ' + esc(fmtDate(s.hasta)) + ').</div>' + html + '</div>';
+  }
+  var VISTA_PERMISO = { asistencia: 'asistencia', trabajos: 'trabajos', examenes: 'examenes', calificaciones: 'calificaciones', alumno: 'calificaciones' };
+  function primeraVista() {
+    var v = ['asistencia', 'trabajos', 'examenes', 'calificaciones'].filter(function (x) { return puede(VISTA_PERMISO[x]); })[0];
+    return v || 'mas';
+  }
+
   function toast(msg, isError) {
     var t = document.getElementById('toast');
     t.textContent = msg; t.className = 'toast' + (isError ? ' error' : ''); t.hidden = false;
@@ -122,6 +141,7 @@
     if (!S.groupsLoaded) return renderShell('<div class="loading"><div class="spinner"></div>Cargando…</div>', false);
     if (!S.grupoId || S.view === 'grupos') return renderShell(viewGrupos(), false);
     if (S.loading || !S.data) return renderShell('<div class="loading"><div class="spinner"></div>Cargando grupo…</div>', true);
+    if (esSup() && VISTA_PERMISO[S.view] && !puede(VISTA_PERMISO[S.view])) S.view = primeraVista();
     var html;
     switch (S.view) {
       case 'asistencia': html = viewAsistencia(); break;
@@ -143,16 +163,19 @@
         var futuro = p.inicio > today();
         return '<option value="' + p.id + '"' + (p.id === S.periodoId ? ' selected' : '') + (futuro ? ' disabled' : '') + '>' + esc(p.nombre) + (futuro ? ' (aún no)' : '') + '</option>';
       }).join('') + '</select>' : '') +
-      (S.grupoId ? '<button class="icon-btn" data-act="cambiar-grupo" title="Mis grupos" aria-label="Mis grupos">⇄</button>' : '') +
+      (S.grupoId && !esSup() ? '<button class="icon-btn" data-act="cambiar-grupo" title="Mis grupos" aria-label="Mis grupos">⇄</button>' : '') +
       '</header>';
     var nav = '';
     if (withNav) {
-      var tabs = [['asistencia', '📋', 'Asistencia'], ['trabajos', '📝', 'Trabajos'], ['examenes', '🧪', 'Exámenes'], ['calificaciones', '📊', 'Calificaciones'], ['mas', '☰', 'Más']];
+      var tabs = [['asistencia', '📋', 'Asistencia'], ['trabajos', '📝', 'Trabajos'], ['examenes', '🧪', 'Exámenes'], ['calificaciones', '📊', 'Calificaciones'], ['mas', '☰', 'Más']]
+        .filter(function (t) { return !VISTA_PERMISO[t[0]] || puede(VISTA_PERMISO[t[0]]); });
       nav = '<nav class="bottomnav">' + tabs.map(function (t) {
         return '<button data-act="nav" data-v="' + t[0] + '" class="' + (S.view === t[0] ? 'active' : '') + '"><span class="ic">' + t[1] + '</span>' + t[2] + '</button>';
       }).join('') + '</nav>';
     }
-    $app.innerHTML = top + '<main>' + content + '</main>' + nav;
+    var franja = esSup() && S.user.suplencia ? '<div class="sup-franja">🧑‍🏫 Suplente · hasta el ' + esc(fmtDate(S.user.suplencia.hasta)) + (S.user.suplencia.titular ? ' · Titular: ' + esc(S.user.suplencia.titular) : '') + '</div>' : '';
+    $app.innerHTML = top + franja + '<main>' + content + '</main>' + nav;
+    $app.querySelectorAll('.solo-lectura input[data-input], .solo-lectura button.state').forEach(function (el) { el.disabled = true; });
   }
 
   // ===================== Login =====================
@@ -169,7 +192,7 @@
       var f = e.target, btn = f.querySelector('button');
       btn.disabled = true; btn.textContent = 'Entrando…';
       api('login', null, { usuario: f.usuario.value, password: f.password.value }).then(function (r) {
-        S.token = r.token; S.user = r.usuario; S.view = 'asistencia';
+        S.token = r.token; S.user = r.usuario; S.view = primeraVista();
         return loadGroups();
       }).then(function () { saveSession(); render(); if (S.grupoId) loadGroupData(); })
         .catch(function (err) { toast(err.message, true); btn.disabled = false; btn.textContent = 'Entrar'; });
@@ -204,7 +227,7 @@
     html += '<div class="list menu-list">' + gs.map(function (g) {
       return '<div class="item" data-act="elegir-grupo" data-id="' + g.id + '"><span class="ic">🏫</span><div class="name"><b>' + esc(g.nombre) + '</b><small>' + [g.escuela, g.ciclo, S.user.rol === 'admin' ? g.maestra : ''].filter(Boolean).map(esc).join(' · ') + '</small></div>' + (g.activo ? '' : '<span class="badge off">Archivado</span>') + '<span>›</span></div>';
     }).join('') + '</div>';
-    html += '<div style="margin-top:12px"><button class="btn primary block" data-act="grupo-nuevo">+ Nuevo grupo</button></div>';
+    if (!esSup()) html += '<div style="margin-top:12px"><button class="btn primary block" data-act="grupo-nuevo">+ Nuevo grupo</button></div>';
     if (S.user.rol === 'admin') html += '<div style="margin-top:12px" class="list menu-list"><div class="item" data-act="admin-sin-grupo"><span class="ic">🔐</span><div class="name">Administración (usuarios y grupos)</div><span>›</span></div></div>';
     html += '<div style="margin-top:12px"><button class="btn ghost" data-act="logout">Cerrar sesión</button></div>';
     if (S.mas === 'admin' && S.view === 'grupos') html = viewAdmin(true);
@@ -248,7 +271,7 @@
     if (sinClase) {
       html += '<div class="banner warn"><b>Día sin clase:</b> ' + esc(sinClase.motivo) + '<br><span class="small">No cuenta para asistencias.</span></div>' +
         '<button class="btn block" data-act="asis-quitar-sinclase">Quitar “sin clase” y pasar lista</button>';
-      return html;
+      return soloVer(!fechaEditable(f), html);
     }
 
     if (!alumnosActivos().length) return html + '<div class="banner info">Este grupo todavía no tiene alumnos. Agrégalos en <b>Más → Alumnos</b> (puedes pegar la lista completa).</div><button class="btn primary block" data-act="mas" data-v="alumnos">Agregar alumnos</button>';
@@ -258,17 +281,18 @@
       return '<div class="stat"><b class="st-' + k + '" style="background:none">' + cuenta[k] + '</b><span>' + ESTADOS[k].label + '</span></div>';
     }).join('') + '</div>';
 
+    var ro = !fechaEditable(f);
     var totales = p ? Calc.asistenciasPeriodo(S.data, p.id) : {};
-    html += '<p class="muted small">Toca el estado para cambiarlo: Asistió → Faltó → Retardo → Justificada.</p>';
+    html += '<p class="muted small hint-editar">Toca el estado para cambiarlo: Asistió → Faltó → Retardo → Justificada.</p>';
     html += '<div class="list">' + alumnosActivos().map(function (a) {
       var e = A.estados[a.id], t = totales[a.id];
       return '<div class="item"><span class="num">' + a.num + '</span><div class="name">' + esc(a.nombre) +
         (t ? '<small>' + t.asistio + '/' + t.posibles + ' en ' + esc(p.nombre) + '</small>' : '') + '</div>' +
         '<button class="state st-' + e + '" data-act="asis-toggle" data-id="' + a.id + '">' + ESTADOS[e].label + '</button></div>';
     }).join('') + '</div>';
-    html += '<div style="margin-top:12px" class="row"><button class="btn" data-act="asis-todos">Todos asistieron</button><button class="btn ghost" data-act="asis-sinclase">Marcar día sin clase</button></div>';
+    html += '<div style="margin-top:12px" class="row"><button class="btn" data-act="asis-todos">Todos asistieron</button>' + (A.saved && !puede('eliminar') ? '' : '<button class="btn ghost" data-act="asis-sinclase">Marcar día sin clase</button>') + '</div>';
     html += '<div class="sticky-actions"><div class="inner"><button class="btn primary" data-act="asis-guardar">' + (A.saved ? 'Guardar cambios' : 'Guardar asistencia') + '</button></div></div>';
-    return html;
+    return soloVer(ro, html);
   }
 
   // ===================== Trabajos =====================
@@ -292,7 +316,7 @@
     var n = alumnosActivos().length;
     var carga = ix.carga[p.id + '|TRAB_' + T.campo];
     html += '<div class="row" style="margin:12px 0"><div class="grow"><h2 style="margin:0">' + esc(campoNombre(T.campo)) + '</h2><span class="muted small">' + acts.length + ' actividades en ' + esc(p.nombre) +
-      (carga ? ' + ' + carga.TOTAL + ' de la libreta' : '') + '</span></div><button class="btn primary" data-act="trab-nueva">+ Nueva</button></div>';
+      (carga ? ' + ' + carga.TOTAL + ' de la libreta' : '') + '</span></div>' + (periodoEditable(p) ? '<button class="btn primary" data-act="trab-nueva">+ Nueva</button>' : '') + '</div>';
     if (!acts.length) html += '<div class="banner info">Aún no hay actividades de este campo en el periodo. Toca “+ Nueva” para registrar la primera.</div>';
     html += '<div class="list">' + acts.map(function (a) {
       var e = ix.entregas[a.id] || {};
@@ -309,7 +333,7 @@
     alumnosActivos().forEach(function (al) { valores[al.id] = a && a.id && e[al.id] != null ? Number(e[al.id]) : 1; });
     var per = periodo(), fDef = today();
     if (per && (fDef < per.inicio || fDef > per.fin)) fDef = per.fin < today() ? per.fin : per.inicio;
-    S.trab.editing = { id: a && a.id, titulo: a ? a.titulo : '', fecha: a ? a.fecha : fDef, campo: a ? a.campo : S.trab.campo, valores: valores };
+    S.trab.editing = { id: a && a.id, titulo: a ? a.titulo : '', fecha: a ? a.fecha : fDef, fechaOriginal: a ? a.fecha : null, campo: a ? a.campo : S.trab.campo, valores: valores };
     S.dirty = !(a && a.id);
   }
 
@@ -317,18 +341,21 @@
     var E = S.trab.editing;
     var hechos = 0;
     Object.keys(E.valores).forEach(function (k) { hechos += E.valores[k]; });
-    var html = '<div class="row" style="margin-bottom:8px"><button class="btn ghost" data-act="trab-volver">‹ Volver</button><span class="grow"></span><span class="badge">' + esc(campoNombre(E.campo)) + '</span></div>' +
-      '<div class="card stack"><label class="field"><span>Nombre de la actividad</span><input type="text" data-input="trab-titulo" value="' + esc(E.titulo) + '" placeholder="Ej: Sustantivos y adjetivos"></label>' +
-      '<label class="field"><span>Fecha</span><input type="date" data-input="trab-fecha" value="' + E.fecha + '"' + (periodo() ? ' min="' + periodo().inicio + '" max="' + periodo().fin + '"' : '') + '></label></div>' +
-      '<p class="muted small">Todos inician como “Entregó”. Toca para cambiar: Entregó → No → Medio.</p>' +
+    var ro = !!E.fechaOriginal && !fechaEditable(E.fechaOriginal);
+    var per = periodo(), fMin = per ? per.inicio : '', fMax = per ? per.fin : '', s = SUP();
+    if (s && !s.permisos.fueraPeriodo) { if (s.desde > fMin) fMin = s.desde; if (s.hasta < fMax || !fMax) fMax = s.hasta; }
+    var head = '<div class="row" style="margin-bottom:8px"><button class="btn ghost" data-act="trab-volver">‹ Volver</button><span class="grow"></span><span class="badge">' + esc(campoNombre(E.campo)) + '</span></div>';
+    var html = '<div class="card stack"><label class="field"><span>Nombre de la actividad</span><input type="text" data-input="trab-titulo" value="' + esc(E.titulo) + '" placeholder="Ej: Sustantivos y adjetivos"></label>' +
+      '<label class="field"><span>Fecha</span><input type="date" data-input="trab-fecha" value="' + E.fecha + '"' + (fMin ? ' min="' + fMin + '"' : '') + (fMax ? ' max="' + fMax + '"' : '') + '></label></div>' +
+      '<p class="muted small hint-editar">Todos inician como “Entregó”. Toca para cambiar: Entregó → No → Medio.</p>' +
       '<div class="row" style="margin-bottom:10px"><span class="grow"><b>' + fmt1(hechos).replace('.0', '') + '</b> de ' + alumnosActivos().length + ' entregaron</span><button class="btn" data-act="trab-todos">Todos entregaron</button></div>' +
       '<div class="list">' + alumnosActivos().map(function (a) {
         var v = E.valores[a.id];
         return '<div class="item"><span class="num">' + a.num + '</span><div class="name">' + esc(a.nombre) + '</div><button class="state ' + ENTREGA[v].cls + '" data-act="trab-toggle" data-id="' + a.id + '">' + ENTREGA[v].label + '</button></div>';
       }).join('') + '</div>';
-    if (E.id) html += '<div style="margin-top:14px"><button class="btn danger block" data-act="trab-eliminar">Eliminar actividad</button></div>';
+    if (E.id && puede('eliminar')) html += '<div style="margin-top:14px"><button class="btn danger block" data-act="trab-eliminar">Eliminar actividad</button></div>';
     html += '<div class="sticky-actions"><div class="inner"><button class="btn primary" data-act="trab-guardar">Guardar actividad</button></div></div>';
-    return html;
+    return head + soloVer(ro, html);
   }
 
   // ===================== Exámenes =====================
@@ -347,17 +374,17 @@
 
   function viewExamenes() {
     var X = S.ex, p = periodo();
-    if (X.campo === 'DISC') return chipsExamen(p) + viewDisciplina(true);
+    if (X.campo === 'DISC') return chipsExamen(p) + soloVer(!puede('examenes') || !periodoEditable(p), viewDisciplina(true), !puede('examenes') ? 'tu acceso no incluye capturar' : null);
     if (String(X.campo).indexOf('K:') === 0) {
       var kk = conceptoPorClave(X.campo.slice(2));
-      if (kk) return chipsExamen(p) + viewPuntos(kk);
+      if (kk) return chipsExamen(p) + soloVer(!puede('examenes') || !periodoEditable(p), viewPuntos(kk), !puede('examenes') ? 'tu acceso no incluye capturar' : null);
       X.campo = null;
     }
     X.campo = campoValido(X.campo);
     if (!X.campo) return '<div class="banner warn">Este grupo no tiene materias activas. Agrégalas en Más → Materias.</div>';
     if (X.tipo === 'trimestral' && !p) return '<div class="banner warn">Configura los periodos en Más → Periodos.</div>';
     cargarExamen();
-    var html = chipsExamen(p);
+    var html = '';
     var r = Number(X.reactivos) || 0;
     var cals = alumnosActivos().map(function (a) { var v = X.valores[a.id]; return v === '' || !r ? null : Number(v) / r * 10; });
     var d = Calc.distribucion(cals);
@@ -369,16 +396,17 @@
         '<div class="stat" style="background:var(--warn-bg)"><b style="color:var(--warn)">' + d.medio + '</b><span>6.5 a 8.9</span></div>' +
         '<div class="stat" style="background:var(--ok-bg)"><b style="color:var(--ok)">' + d.alto + '</b><span>9 o más</span></div></div></div>' : '') +
       '</div>';
-    html += '<div class="row" style="margin-bottom:8px"><p class="muted small grow" style="margin:0">Escribe los aciertos. Déjalo vacío si el alumno faltó al examen.</p><button class="btn" data-act="pegar-abrir" data-tipo="ex">📋 Pegar lista</button></div>';
+    html += '<div class="row" style="margin-bottom:8px"><p class="muted small grow hint-editar" style="margin:0">Escribe los aciertos. Déjalo vacío si el alumno faltó al examen.</p><button class="btn" data-act="pegar-abrir" data-tipo="ex">📋 Pegar lista</button></div>';
     html += '<div class="list">' + alumnosActivos().map(function (a, i) {
       var v = X.valores[a.id];
       var cal = v === '' || !r ? null : Number(v) / r * 10;
       return '<div class="item"><span class="num">' + a.num + '</span><div class="name">' + esc(a.nombre) + '<small>' + (v === '' ? 'Faltó / sin capturar' : 'Calificación ' + fmt1(cal)) + '</small></div>' +
         '<input type="number" min="0" inputmode="numeric" data-input="ex-aciertos" data-id="' + a.id + '" data-i="' + i + '" value="' + esc(v) + '" enterkeyhint="next"></div>';
     }).join('') + '</div>';
-    if (X.existe) html += '<div style="margin-top:14px"><button class="btn danger block" data-act="ex-eliminar">Eliminar este examen</button></div>';
+    if (X.existe && puede('eliminar')) html += '<div style="margin-top:14px"><button class="btn danger block" data-act="ex-eliminar">Eliminar este examen</button></div>';
     html += '<div class="sticky-actions"><div class="inner"><button class="btn primary" data-act="ex-guardar">Guardar examen</button></div></div>';
-    return html;
+    var roEx = !puede('examenes') || (X.tipo === 'diagnostico' ? (esSup() && !SUP().permisos.fueraPeriodo) : !periodoEditable(p));
+    return chipsExamen(p) + soloVer(roEx, html, !puede('examenes') ? 'tu acceso no incluye capturar' : X.tipo === 'diagnostico' ? 'el diagnóstico es de inicio de ciclo' : null);
   }
 
   /** Porcentaje efectivo en una materia (si hay conceptos que no aplican ahí, lo demás se escala para sumar 100). */
@@ -484,12 +512,12 @@
     }
 
     var sinDisc = w.disciplina > 0 ? R.alumnos.filter(function (f) { return f.disc.puntos == null; }).length : 0;
-    if (sinDisc) html += '<div class="banner warn small">' + sinDisc + ' alumnos sin puntos de disciplina en este periodo (cuentan como 0). <a href="#" data-act="ir-disciplina">Capturar disciplina</a></div>';
+    if (sinDisc) html += '<div class="banner warn small">' + sinDisc + ' alumnos sin puntos de disciplina en este periodo (cuentan como 0).' + (puede('examenes') ? ' <a href="#" data-act="ir-disciplina">Capturar disciplina</a>' : '') + '</div>';
     R.conceptos.forEach(function (k) {
       if (!k.peso) return;
       var falta = 0;
       R.alumnos.forEach(function (f) { R.campos.forEach(function (c) { if (f.campos[c.id].cal != null && f.campos[c.id].extras[k.clave] && f.campos[c.id].extras[k.clave].valor == null) falta++; }); });
-      if (falta) html += '<div class="banner warn small">Falta capturar <b>' + esc(k.nombre) + '</b> (' + falta + ' ' + (k.tipo === 'materia' ? 'calificaciones' : 'en total') + '; cuentan como 0). <a href="#" data-act="ir-concepto" data-v="' + esc(k.clave) + '">Capturar</a></div>';
+      if (falta) html += '<div class="banner warn small">Falta capturar <b>' + esc(k.nombre) + '</b> (' + falta + ' ' + (k.tipo === 'materia' ? 'calificaciones' : 'en total') + '; cuentan como 0).' + (puede('examenes') ? ' <a href="#" data-act="ir-concepto" data-v="' + esc(k.clave) + '">Capturar</a>' : '') + '</div>';
     });
 
     if (tab === 'RIESGO') return html + viewRiesgo(enRiesgo, p);
@@ -519,7 +547,7 @@
         var d = R.resumen[c.id];
         return '<tr><td class="left">' + c.nombre + '</td><td>' + d.bajo + '</td><td>' + d.medio + '</td><td>' + d.alto + '</td><td>' + gradeHtml(d.promedio) + '</td></tr>';
       }).join('') + '</tbody></table></div>';
-    html += '<div style="margin-top:14px" class="row"><button class="btn primary grow" data-act="exportar">⬇ Descargar Excel</button></div>';
+    if (puede('descargar')) html += '<div style="margin-top:14px" class="row"><button class="btn primary grow" data-act="exportar">⬇ Descargar Excel</button></div>';
     return html;
   }
 
@@ -709,7 +737,7 @@
     if (!a) return '<div class="banner warn">Alumno no encontrado.</div>';
     var p = periodo(), w = S.data.grupo.pesos;
     var Z = Calc.resumenAlumno(S.data, a.id, S.periodoId);
-    var html = '<div class="row no-print" data-html2canvas-ignore="true" style="margin-bottom:8px"><button class="btn ghost" data-act="resumen-volver">‹ Volver</button><span class="grow"></span><button class="btn" data-act="resumen-pdf">📄 Guardar PDF</button></div>' +
+    var html = '<div class="row no-print" data-html2canvas-ignore="true" style="margin-bottom:8px"><button class="btn ghost" data-act="resumen-volver">‹ Volver</button><span class="grow"></span>' + (puede('descargar') ? '<button class="btn" data-act="resumen-pdf">📄 Guardar PDF</button>' : '') + '</div>' +
       '<div class="card"><div class="muted small">' + esc(S.data.grupo.nombre) + (S.data.escuela ? ' · ' + esc(S.data.escuela.nombre) : '') + ' · Ciclo ' + esc(S.data.grupo.ciclo || '') + '</div>' +
       '<h2 style="margin:4px 0">' + esc(a.nombre) + '</h2><div class="muted small">' + (a.activo ? 'Número de lista ' + a.num : '<b>' + esc(ESTADO_ALUMNO[a.estado]) + '</b>' + (a.fechaBaja ? ' el ' + esc(fmtDate(a.fechaBaja)) : '') + (a.nota ? ' · ' + esc(a.nota) : '')) + '</div></div>';
     if (!a.activo) return html + '<div class="banner info">El alumno ya no está activo en el grupo; sus calificaciones no se calculan.</div>';
@@ -785,7 +813,9 @@
 
   // ===================== Más =====================
   function viewMas() {
+    if (esSup()) return viewMasSuplente();
     switch (S.mas) {
+      case 'suplentes': return back() + viewSuplentes();
       case 'disciplina': return back() + viewDisciplina();
       case 'alumnos': return back() + viewAlumnos();
       case 'periodos': return back() + viewPeriodos();
@@ -805,6 +835,7 @@
       ['alumnos', '👧', 'Alumnos', 'Lista, altas y bajas'],
       ['periodos', '📅', 'Periodos y porcentajes', 'Trimestres y ponderación'],
       ['carga', '📥', 'Totales de la libreta', 'Lo que ya tenías registrado antes de la app'],
+      ['suplentes', '🧑‍🏫', 'Suplentes', 'Acceso temporal para tus días económicos'],
       ['password', '🔑', 'Cambiar mi contraseña', ''],
       ['aviso', '🔒', 'Aviso de privacidad', '']
     ];
@@ -813,6 +844,127 @@
       return '<div class="item" data-act="mas" data-v="' + i[0] + '"><span class="ic">' + i[1] + '</span><div class="name"><b>' + i[2] + '</b>' + (i[3] ? '<small>' + i[3] + '</small>' : '') + '</div><span>›</span></div>';
     }).join('') + '</div><div style="margin-top:14px"><button class="btn ghost" data-act="logout">Cerrar sesión</button></div>';
   }
+  // ===================== Suplentes =====================
+  var PERMISOS_SUP = [
+    ['asistencia', '📋', 'Pasar lista', true],
+    ['trabajos', '📝', 'Registrar trabajos', true],
+    ['examenes', '🧪', 'Capturar exámenes, disciplina y otros conceptos', false],
+    ['calificaciones', '📊', 'Ver calificaciones y el resumen de cada alumno', false],
+    ['eliminar', '🗑️', 'Eliminar registros (actividades, exámenes, lista de un día)', false],
+    ['descargar', '⬇', 'Descargar Excel y PDF', false],
+    ['fueraPeriodo', '📆', 'Modificar registros de días fuera de su suplencia', false]
+  ];
+  var ESTADO_SUP = { activa: ['Activa', ''], proxima: ['Próxima', ''], vencida: ['Vencida', ' off'], terminada: ['Terminada', ' off'] };
+  function permisosTexto(pm) {
+    return PERMISOS_SUP.filter(function (x) { return pm[x[0]]; }).map(function (x) { return x[2].split(' (')[0]; }).join(' · ');
+  }
+  function fechaHora(isoStr) {
+    var d = new Date(isoStr);
+    if (isNaN(d)) return '';
+    return fmtDate(iso(d)) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  /** Lo que ve el suplente en "Más": de quién es el grupo, hasta cuándo y qué puede hacer. */
+  function viewMasSuplente() {
+    var s = S.user.suplencia || { permisos: {} };
+    if (S.mas === 'disciplina' && puede('examenes')) return back() + soloVer(!periodoEditable(periodo()), viewDisciplina());
+    S.mas = null;
+    var html = '<div class="card stack"><h2 style="margin:0">Acceso de suplente</h2>' +
+      '<div class="small">Grupo de <b>' + esc(s.titular || 'la maestra titular') + '</b></div>' +
+      '<div class="small">Del <b>' + esc(fmtDate(s.desde)) + '</b> al <b>' + esc(fmtDate(s.hasta)) + '</b>. Después de esa fecha el acceso se apaga solo.</div>' +
+      '<div class="small"><b>Puedes:</b><ul style="margin:4px 0 0;padding-left:18px">' + PERMISOS_SUP.filter(function (x) { return s.permisos[x[0]]; }).map(function (x) { return '<li>' + x[2] + '</li>'; }).join('') + '</ul></div>' +
+      (s.permisos.fueraPeriodo ? '' : '<div class="muted small">Solo puedes modificar lo de tus fechas; lo demás lo ves sin poder cambiarlo.</div>') +
+      '<div class="muted small">Lo que guardes queda anotado para la maestra titular.</div></div>';
+    var items = [];
+    if (puede('examenes')) items.push(['disciplina', '⭐', 'Disciplina', 'Puntos por periodo']);
+    items.push(['aviso', '🔒', 'Aviso de privacidad', '']);
+    html += '<div class="list menu-list" style="margin-top:12px">' + items.map(function (i) {
+      return '<div class="item" data-act="mas" data-v="' + i[0] + '"><span class="ic">' + i[1] + '</span><div class="name"><b>' + i[2] + '</b>' + (i[3] ? '<small>' + i[3] + '</small>' : '') + '</div><span>›</span></div>';
+    }).join('') + '</div><div style="margin-top:14px"><button class="btn ghost" data-act="logout">Cerrar sesión</button></div>';
+    return html;
+  }
+
+  function cargarSuplentes() {
+    S.sup = { grupoId: S.grupoId };
+    api('listSuplencias', { grupoId: S.grupoId }).then(function (r) {
+      if (S.sup && S.sup.grupoId === S.grupoId) { S.sup.data = r; render(); }
+    }).catch(function (e) { S.sup = { grupoId: S.grupoId, error: e.message }; render(); });
+  }
+
+  function viewSuplentes() {
+    if (!S.sup || S.sup.grupoId !== S.grupoId) cargarSuplentes();
+    var html = '<h2>Suplentes</h2><p class="muted small" style="margin-top:-6px">Dale acceso temporal a quien te cubra en tus días económicos. Tú decides qué puede hacer y el acceso se apaga solo al terminar la fecha.</p>' +
+      '<button class="btn primary block" data-act="sup-nuevo">+ Dar acceso a un suplente</button>';
+    if (S.sup.error) return html + '<div class="banner warn" style="margin-top:12px">' + esc(S.sup.error) + '</div>';
+    if (!S.sup.data) return html + '<div class="loading"><div class="spinner"></div>Cargando…</div>';
+    var L = S.sup.data;
+    if (L.suplencias.length) {
+      html += '<div class="list" style="margin-top:12px">' + L.suplencias.map(function (x) {
+        var e = ESTADO_SUP[x.estado] || ['', ''];
+        var editable = x.estado !== 'terminada';
+        return '<div class="item' + (editable ? ' clickable" data-act="sup-abrir" data-id="' + x.id : '') + '"><div class="name"><b>' + esc(x.nombre) + '</b>' +
+          '<small>@' + esc(x.usuario) + ' · ' + esc(fmtDate(x.desde)) + ' – ' + esc(fmtDate(x.hasta)) + '</small>' +
+          '<small>' + esc(permisosTexto(x.permisos)) + '</small></div><span class="badge' + e[1] + '">' + e[0] + '</span>' + (editable ? '<span>›</span>' : '') + '</div>';
+      }).join('') + '</div>';
+    } else {
+      html += '<div class="banner info" style="margin-top:12px">Todavía no has dado acceso a ningún suplente.</div>';
+    }
+    html += '<h3 style="margin-top:18px">Lo que hicieron los suplentes</h3>';
+    if (!L.bitacora.length) return html + '<p class="muted small">Aquí aparecerá cada cosa que guarde o borre un suplente.</p>';
+    html += '<div class="list">' + L.bitacora.slice(0, 100).map(function (b) {
+      return '<div class="item"><div class="name">' + esc(b.detalle) + '<small>' + esc(b.nombre) + ' · ' + esc(fechaHora(b.fechaHora)) + '</small></div></div>';
+    }).join('') + '</div>';
+    return html;
+  }
+
+  function modalSuplencia(x) {
+    var nuevo = !x;
+    var hoy = today();
+    x = x || { nombre: '', desde: hoy, hasta: hoy, permisos: {} };
+    var pm = nuevo ? PERMISOS_SUP.reduce(function (o, p) { o[p[0]] = p[3]; return o; }, {}) : x.permisos;
+    openModal('<div class="row"><h2 class="grow">' + (nuevo ? 'Nuevo suplente' : 'Editar acceso') + '</h2><button class="icon-btn" data-act="cerrar-modal">✕</button></div>' +
+      '<form id="form-suplente" class="stack">' +
+      '<label class="field"><span>Nombre del suplente</span><input type="text" name="nombre" value="' + esc(x.nombre) + '" required maxlength="60" placeholder="Ej: Laura Gómez"></label>' +
+      '<div class="row nowrap"><label class="field grow"><span>Desde</span><input type="date" name="desde" value="' + x.desde + '" required></label>' +
+      '<label class="field grow"><span>Hasta</span><input type="date" name="hasta" value="' + x.hasta + '" min="' + hoy + '" required></label></div>' +
+      '<div class="small"><b>¿Qué puede hacer?</b></div>' +
+      '<div class="stack" style="gap:6px">' + PERMISOS_SUP.map(function (p) {
+        return '<label class="row nowrap small"><input type="checkbox" name="p_' + p[0] + '"' + (pm[p[0]] ? ' checked' : '') + '> <span>' + p[1] + ' ' + p[2] + '</span></label>';
+      }).join('') + '</div>' +
+      '<p class="muted small" style="margin:4px 0 0">Nunca podrá cambiar alumnos, materias, porcentajes ni periodos. Si no marcas “fuera de su suplencia”, solo podrá modificar lo de sus fechas.</p>' +
+      '<button class="btn primary block" type="submit">' + (nuevo ? 'Crear acceso' : 'Guardar cambios') + '</button></form>' +
+      (nuevo ? '' : '<div class="stack" style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px">' +
+        '<button class="btn block" data-act="sup-reset" data-id="' + x.id + '">🔑 Darle una contraseña nueva</button>' +
+        '<button class="btn danger block" data-act="sup-terminar" data-id="' + x.id + '">Terminar el acceso ahora</button></div>'));
+    document.getElementById('form-suplente').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var f = e.target, permisos = {};
+      PERMISOS_SUP.forEach(function (p) { permisos[p[0]] = f['p_' + p[0]].checked; });
+      if (f.hasta.value < f.desde.value) return toast('La fecha “hasta” es antes que “desde”', true);
+      var datos = { grupoId: S.grupoId, id: x.id, nombre: f.nombre.value, desde: f.desde.value, hasta: f.hasta.value, permisos: permisos };
+      busy(f.querySelector('button[type=submit]'), api('saveSuplencia', datos), nuevo ? null : 'Acceso actualizado').then(function (r) {
+        S.sup = null;
+        if (r && r.password) modalCredenciales(datos.nombre, r.usuario, r.password, datos.desde, datos.hasta);
+        else closeModal();
+        render();
+      });
+    });
+  }
+
+  /** Muestra usuario y contraseña una sola vez, listos para compartir. */
+  function modalCredenciales(nombre, usuario, password, desde, hasta) {
+    var url = location.origin + location.pathname;
+    S.credTexto = 'Hola ' + nombre + ', este es tu acceso temporal al registro del grupo ' + (S.data ? S.data.grupo.nombre : '') + ':\n' +
+      'App: ' + url + '\nUsuario: ' + usuario + '\nContraseña: ' + password + '\n' +
+      'Válido del ' + fmtDate(desde) + ' al ' + fmtDate(hasta) + '.';
+    openModal('<div class="row"><h2 class="grow">Acceso listo</h2><button class="icon-btn" data-act="cerrar-modal">✕</button></div>' +
+      '<p class="small">Dale estos datos a <b>' + esc(nombre) + '</b>:</p>' +
+      '<div class="card cred"><div><span class="muted small">Usuario</span><b>' + esc(usuario) + '</b></div><div><span class="muted small">Contraseña</span><b>' + esc(password) + '</b></div></div>' +
+      '<div class="banner warn small">Anótalos o compártelos ahora: la contraseña no se vuelve a mostrar. Si se pierde, puedes darle una nueva.</div>' +
+      '<div class="row">' + (navigator.share ? '<button class="btn primary grow" data-act="sup-compartir">📤 Compartir</button>' : '') +
+      '<button class="btn grow" data-act="sup-copiar">📋 Copiar mensaje</button></div>');
+  }
+
   function back() { return '<button class="btn ghost" data-act="mas" data-v="" style="margin-bottom:8px">‹ Más</button>'; }
 
   function viewDisciplina(enExamenes) {
@@ -1195,7 +1347,7 @@
   var actions = {
     nav: function (el) { if (!confirmLeave()) return; S.view = el.dataset.v; S.mas = null; S.trab.editing = null; S.asis = null; S.ex.key = null; render(); window.scrollTo(0, 0); },
     'cambiar-grupo': function () { if (!confirmLeave()) return; S.view = 'grupos'; S.mas = null; render(); },
-    'elegir-grupo': function (el) { S.grupoId = el.dataset.id; S.view = 'asistencia'; S.mas = null; S.data = null; S.periodoId = null; saveSession(); loadGroupData(); },
+    'elegir-grupo': function (el) { S.grupoId = el.dataset.id; S.view = primeraVista(); S.mas = null; S.data = null; S.periodoId = null; S.sup = null; saveSession(); loadGroupData(); },
     'admin-sin-grupo': function () { S.view = 'grupos'; S.mas = 'admin'; S.admin.users = null; render(); },
     'admin-salir': function () { S.mas = null; render(); },
     logout: function () { if (!confirmLeave()) return; api('logout').catch(function () {}); clearSession(); render(); },
@@ -1204,7 +1356,7 @@
       if (!confirmLeave()) return;
       if (S.view !== 'mas') S.view = 'mas'; S.mas = el.dataset.v || null; S.matEdit = null; S.elegirFormato = false;
       if (S.mas === 'aviso') { S.mas = null; window.open('aviso-privacidad.html', '_blank'); return; }
-      if (S.mas === 'grupos') { S.mas = null; S.view = 'grupos'; render(); window.scrollTo(0, 0); return; } if (S.mas === 'admin') S.admin.users = null; S.disc.key = null; S.carga.key = null; render(); window.scrollTo(0, 0); },
+      if (S.mas === 'grupos') { S.mas = null; S.view = 'grupos'; render(); window.scrollTo(0, 0); return; } if (S.mas === 'admin') S.admin.users = null; if (S.mas === 'suplentes') S.sup = null; S.disc.key = null; S.carga.key = null; render(); window.scrollTo(0, 0); },
 
     // Asistencia
     'asis-dia': function (el) {
@@ -1261,6 +1413,7 @@
       if (!E.titulo.trim()) return toast('Escribe el nombre de la actividad', true);
       var per = periodo();
       if (per && (E.fecha < per.inicio || E.fecha > per.fin)) return toast('La fecha debe estar dentro de ' + per.nombre + ' (' + fmtDate(per.inicio) + ' – ' + fmtDate(per.fin) + ')', true);
+      if (!fechaEditable(E.fecha)) return toast('Como suplente solo puedes registrar del ' + fmtDate(SUP().desde) + ' al ' + fmtDate(SUP().hasta), true);
       var regs = Object.keys(E.valores).map(function (k) { return { alumnoId: k, valor: E.valores[k] }; });
       busy(el, api('saveActivity', { grupoId: S.grupoId, actividad: { id: E.id, campo: E.campo, fecha: E.fecha, titulo: E.titulo }, registros: regs }), 'Actividad guardada')
         .then(function () { S.dirty = false; S.trab.editing = null; return refresh(); });
@@ -1474,6 +1627,24 @@
     'mat-guardar': function (el) {
       var L = S.matEdit.filter(function (m) { return m.clave || m.nombre.trim(); });
       busy(el, api('saveMaterias', { grupoId: S.grupoId, materias: L }), 'Materias guardadas').then(function () { S.dirty = false; S.matEdit = null; return refresh(); });
+    },
+    // Suplentes
+    'sup-nuevo': function () { modalSuplencia(null); },
+    'sup-abrir': function (el) { var x = S.sup && S.sup.data && S.sup.data.suplencias.filter(function (y) { return y.id === el.dataset.id; })[0]; if (x) modalSuplencia(x); },
+    'sup-terminar': function (el) {
+      if (!confirm('¿Terminar este acceso ahora? El suplente ya no podrá entrar. Lo que registró se queda.')) return;
+      busy(el, api('endSuplencia', { grupoId: S.grupoId, id: el.dataset.id }), 'Acceso terminado').then(function () { closeModal(); S.sup = null; render(); });
+    },
+    'sup-reset': function (el) {
+      if (!confirm('¿Darle una contraseña nueva? La anterior deja de servir.')) return;
+      var x = S.sup.data.suplencias.filter(function (y) { return y.id === el.dataset.id; })[0];
+      busy(el, api('resetSuplente', { grupoId: S.grupoId, id: el.dataset.id })).then(function (r) { modalCredenciales(x.nombre, r.usuario, r.password, x.desde, x.hasta); });
+    },
+    'sup-compartir': function () { navigator.share({ text: S.credTexto }).catch(function () {}); },
+    'sup-copiar': function () {
+      var ok = function () { toast('Mensaje copiado'); };
+      if (navigator.clipboard) navigator.clipboard.writeText(S.credTexto).then(ok, function () { prompt('Copia el mensaje:', S.credTexto); });
+      else prompt('Copia el mensaje:', S.credTexto);
     },
     'grupo-editar': function (el) { modalGrupo(S.groups.filter(function (g) { return g.id === el.dataset.id; })[0]); }
   };

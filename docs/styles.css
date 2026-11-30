@@ -149,3 +149,12 @@ tr.clickable { cursor: pointer; }
 .pdf-modo { width: 720px; max-width: none; background: #fff; padding: 0; }
 .pdf-modo .card, .pdf-modo .table-wrap { box-shadow: none; border: 1px solid #e6e3f0; }
 .pdf-modo .table-wrap { overflow: visible; }
+
+/* Suplentes */
+.sup-franja { background: var(--info-bg, #e8f0fb); color: var(--info, #1f5fae); font-size: 13px; font-weight: 600; text-align: center; padding: 6px 12px; }
+.card.cred { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.card.cred div { display: flex; flex-direction: column; gap: 2px; }
+.card.cred b { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: .5px; word-break: break-all; }
+.solo-lectura .sticky-actions, .solo-lectura [data-act="pegar-abrir"], .solo-lectura .btn.danger,
+.solo-lectura [data-act$="-todos"], .solo-lectura [data-act="asis-sinclase"], .solo-lectura [data-act="asis-quitar-sinclase"], .solo-lectura .hint-editar { display: none !important; }
+.solo-lectura button.state:disabled { opacity: 1; cursor: default; }

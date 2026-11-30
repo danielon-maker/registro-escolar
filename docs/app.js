@@ -79,26 +79,127 @@
   window.addEventListener('beforeunload', function (e) { if (S.dirty) { e.preventDefault(); e.returnValue = ''; } });
 
   // ===================== API =====================
-  function api(action, payload, extra) {
+  /** Llamada directa al servidor. Si no hay red, el error lleva red: true. */
+  function apiServidor(action, payload, extra) {
     if (!CFG.API_URL || CFG.API_URL.indexOf('http') !== 0) return Promise.reject(new Error('Falta configurar API_URL en config.js'));
     var body = Object.assign({ action: action, token: S.token, payload: payload || {} }, extra || {});
-    return fetch(CFG.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) })
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var tiempo = setTimeout(function () { if (ctrl) ctrl.abort(); }, 30000);
+    var sinRed = function () { return Object.assign(new Error('Sin internet'), { red: true }); };
+    if (navigator.onLine === false) { clearTimeout(tiempo); return Promise.reject(sinRed()); }
+    return fetch(CFG.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) { return r.json(); })
-      .catch(function () { throw new Error('Sin conexión con el servidor'); })
+      .catch(function () { throw sinRed(); })
       .then(function (j) {
+        clearTimeout(tiempo);
         if (!j.ok) {
           if (j.auth) { clearSession(); render(); }
-          throw new Error(j.error || 'Error');
+          throw Object.assign(new Error(j.error || 'Error'), { auth: !!j.auth });
         }
+        if (S.sinRed) { S.sinRed = false; setTimeout(function () { sincronizar(); render(); }, 0); }
         return j.data;
-      });
+      }, function (e) { clearTimeout(tiempo); throw e; });
+  }
+
+  // ===================== Sin internet =====================
+  var LS_FILA = 'registro_escolar_fila', LS_MAPA = 'registro_escolar_mapa', LS_CACHE = 'registro_escolar_cache';
+  function leerLS(k, def) { try { var v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? def : v; } catch (e) { return def; } }
+  function guardarLS(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* sin espacio */ } }
+  var FILA = leerLS(LS_FILA, []), MAPA = leerLS(LS_MAPA, {});
+  function guardarFila() { if (!FILA.length) MAPA = {}; guardarLS(LS_FILA, FILA); guardarLS(LS_MAPA, MAPA); }
+  function filaMia() { return S.user ? FILA.filter(function (it) { return it.usuarioId === S.user.id; }) : []; }
+  function pendientes() { return filaMia().filter(function (it) { return !it.error; }); }
+  function conError() { return filaMia().filter(function (it) { return it.error; }); }
+  /** Última copia de los datos que mandó el servidor (por usuario). */
+  function cache() {
+    var c = leerLS(LS_CACHE, null);
+    return c && S.user && c.usuarioId === S.user.id ? c : { usuarioId: S.user && S.user.id, groups: null, datos: {} };
+  }
+  function guardarCache(fn) { var c = cache(); fn(c); guardarLS(LS_CACHE, c); }
+
+  function encolar(action, payload) {
+    var it = Offline.nuevoItem(action, payload, S.user.id);
+    FILA.push(it); guardarFila();
+    if (S.data && S.grupoId === it.grupoId) Offline.aplicar(S.data, { action: it.action, tempId: it.tempId, payload: Offline.traducir(it.payload, MAPA) });
+    return Offline.respuestaLocal(it);
+  }
+
+  /**
+   * Todas las pantallas llaman aquí. Con internet va al servidor; sin internet, lo del día a día se guarda en el
+   * teléfono (y se envía después) y las consultas usan la última copia guardada.
+   */
+  function api(action, payload, extra) {
+    if (Offline.puedeSinInternet(action) && S.user && pendientes().length) {
+      // Hay cambios anteriores sin enviar: este va detrás de ellos para respetar el orden
+      var r0 = encolar(action, payload); sincronizar(); return Promise.resolve(r0);
+    }
+    return apiServidor(action, payload, extra).then(function (data) {
+      if (action === 'listGroups') guardarCache(function (c) { c.groups = data; });
+      if (action === 'getGroupData') {
+        guardarCache(function (c) { c.datos[payload.grupoId] = data; });
+        data = Offline.reaplicar(data, filaMia(), payload.grupoId, MAPA);
+      }
+      return data;
+    }, function (e) {
+      if (!e.red) throw e;
+      var primeraVez = !S.sinRed; S.sinRed = true;
+      if (primeraVez) setTimeout(render, 0);
+      if (Offline.puedeSinInternet(action) && S.user) return encolar(action, payload);
+      var c = cache();
+      if (action === 'listGroups' && c.groups) return c.groups;
+      if (action === 'getGroupData' && c.datos[payload.grupoId]) return Offline.reaplicar(c.datos[payload.grupoId], filaMia(), payload.grupoId, MAPA);
+      if (action === 'me' && S.user) return S.user;
+      if (action === 'logout') return true;
+      if (action === 'login') throw new Error('Sin internet. Para entrar necesitas conexión; después ya puedes trabajar sin internet.');
+      throw new Error('Sin internet. Esto necesita conexión (pasar lista, trabajos y exámenes sí funcionan sin internet).');
+    });
+  }
+
+  /** Envía lo pendiente. Se llama al volver la conexión, al abrir la app y cada minuto si hay pendientes. */
+  function sincronizar() {
+    if (S.sincronizando || !S.token || !S.user || !pendientes().length) return Promise.resolve();
+    S.sincronizando = true;
+    var uid = S.user.id;
+    var mia = FILA.filter(function (it) { return it.usuarioId === uid; });
+    var otros = FILA.filter(function (it) { return it.usuarioId !== uid; });
+    return Offline.sincronizar(mia, apiServidor, MAPA).then(function (r) {
+      FILA = otros.concat(mia); guardarFila();
+      S.sincronizando = false;
+      if (r.sinRed) S.sinRed = true;
+      if (r.errores) toast(r.errores + ' cambio' + (r.errores === 1 ? '' : 's') + ' no se pudo guardar. Toca el aviso de arriba para verlo.', true);
+      else if (r.enviados && !r.pendientes) toast('Listo: se enviaron ' + r.enviados + ' cambio' + (r.enviados === 1 ? '' : 's') + ' guardados sin internet');
+      if ((r.enviados || r.errores) && S.grupoId && S.token && !S.dirty) return refresh();
+      render();
+    }, function () { S.sincronizando = false; });
+  }
+  window.addEventListener('online', function () { S.sinRed = false; sincronizar().then(render); });
+  window.addEventListener('offline', function () { S.sinRed = true; render(); });
+  setInterval(function () { if (pendientes().length && navigator.onLine !== false) sincronizar(); }, 60000);
+
+  function franjaRed() {
+    var n = pendientes().length, e = conError().length;
+    if (e) return '<div class="red-franja error" data-act="fila-ver">⚠️ ' + e + ' cambio' + (e === 1 ? '' : 's') + ' no se pudo guardar · Ver</div>';
+    if (S.sinRed) return '<div class="red-franja" data-act="fila-ver">📴 Sin internet' + (n ? ' · ' + n + ' cambio' + (n === 1 ? '' : 's') + ' guardado' + (n === 1 ? '' : 's') + ' en el teléfono' : ' · puedes seguir capturando') + '</div>';
+    if (n) return '<div class="red-franja" data-act="fila-ver">' + (S.sincronizando ? '🔄 Enviando ' : '☁️ ') + n + ' cambio' + (n === 1 ? '' : 's') + ' por enviar</div>';
+    return '';
+  }
+
+  function modalFila() {
+    var L = filaMia();
+    openModal('<div class="row"><h2 class="grow">Cambios sin enviar</h2><button class="icon-btn" data-act="cerrar-modal">✕</button></div>' +
+      (L.length ? '<p class="muted small">Se guardaron en este teléfono y se envían solos cuando hay internet.</p><div class="list">' + L.map(function (it) {
+        return '<div class="item"><div class="name">' + esc(Offline.describir(it)) + '<small>' + (it.error ? '<span style="color:var(--bad)">' + esc(it.error) + '</span>' : 'Pendiente · ' + esc(fmtDate(it.creado.slice(0, 10)))) + '</small></div>' +
+          (it.error ? '<button class="btn ghost" data-act="fila-descartar" data-id="' + it.id + '">Descartar</button>' : '') + '</div>';
+      }).join('') + '</div>' : '<div class="banner ok">Todo está enviado.</div>') +
+      (pendientes().length ? '<button class="btn primary block" style="margin-top:12px" data-act="sync-ahora">Enviar ahora</button>' : ''));
   }
 
   function busy(btn, promise, okMsg) {
     var txt = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = 'Guardando…'; }
     return promise.then(function (r) {
-      if (okMsg) toast(okMsg);
+      if (r && r.sinInternet) toast('Guardado en el teléfono. Se enviará cuando haya internet.');
+      else if (okMsg) toast(okMsg);
       return r;
     }).catch(function (e) { toast(e.message, true); throw e; })
       .finally(function () { if (btn) { btn.disabled = false; btn.textContent = txt; } });
@@ -174,7 +275,7 @@
       }).join('') + '</nav>';
     }
     var franja = esSup() && S.user.suplencia ? '<div class="sup-franja">🧑‍🏫 Suplente · hasta el ' + esc(fmtDate(S.user.suplencia.hasta)) + (S.user.suplencia.titular ? ' · Titular: ' + esc(S.user.suplencia.titular) : '') + '</div>' : '';
-    $app.innerHTML = top + franja + '<main>' + content + '</main>' + nav;
+    $app.innerHTML = top + franjaRed() + franja + '<main>' + content + '</main>' + nav;
     $app.querySelectorAll('.solo-lectura input[data-input], .solo-lectura button.state').forEach(function (el) { el.disabled = true; });
   }
 
@@ -194,7 +295,7 @@
       api('login', null, { usuario: f.usuario.value, password: f.password.value }).then(function (r) {
         S.token = r.token; S.user = r.usuario; S.view = primeraVista();
         return loadGroups();
-      }).then(function () { saveSession(); render(); if (S.grupoId) loadGroupData(); })
+      }).then(function () { saveSession(); render(); return sincronizar(); }).then(function () { if (S.grupoId) loadGroupData(); })
         .catch(function (err) { toast(err.message, true); btn.disabled = false; btn.textContent = 'Entrar'; });
     });
   }
@@ -1350,7 +1451,22 @@
     'elegir-grupo': function (el) { S.grupoId = el.dataset.id; S.view = primeraVista(); S.mas = null; S.data = null; S.periodoId = null; S.sup = null; saveSession(); loadGroupData(); },
     'admin-sin-grupo': function () { S.view = 'grupos'; S.mas = 'admin'; S.admin.users = null; render(); },
     'admin-salir': function () { S.mas = null; render(); },
-    logout: function () { if (!confirmLeave()) return; api('logout').catch(function () {}); clearSession(); render(); },
+    logout: function () {
+      if (!confirmLeave()) return;
+      var n = filaMia().length;
+      if (n && !confirm('Tienes ' + n + ' cambio' + (n === 1 ? '' : 's') + ' guardado' + (n === 1 ? '' : 's') + ' en el teléfono que todavía no se envían. Si cierras sesión se pierden. ¿Cerrar de todos modos?')) return;
+      var uid = S.user && S.user.id;
+      FILA = FILA.filter(function (it) { return it.usuarioId !== uid; }); guardarFila();
+      try { localStorage.removeItem(LS_CACHE); } catch (e) { /* nada */ }
+      api('logout').catch(function () {}); clearSession(); render();
+    },
+    'fila-ver': function () { modalFila(); },
+    'fila-descartar': function (el) {
+      if (!confirm('¿Descartar este cambio? No se guardará.')) return;
+      FILA = FILA.filter(function (it) { return it.id !== el.dataset.id; }); guardarFila();
+      modalFila(); refresh();
+    },
+    'sync-ahora': function (el) { el.disabled = true; el.textContent = 'Enviando…'; sincronizar().then(function () { modalFila(); render(); }); },
     'cerrar-modal': closeModal,
     mas: function (el) {
       if (!confirmLeave()) return;
@@ -1729,7 +1845,8 @@
   if (S.token) {
     render();
     api('me').then(function (u) { S.user = u; return loadGroups(); })
-      .then(function () { saveSession(); render(); if (S.grupoId) loadGroupData(); })
+      .then(function () { saveSession(); render(); return sincronizar(); })
+      .then(function () { if (S.grupoId && S.token) loadGroupData(); })
       .catch(function (e) { if (S.token) toast(e.message, true); render(); });
   } else {
     render();
